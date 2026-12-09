@@ -1,0 +1,234 @@
+# LEANCAP initial diagnostic; packet v2 A/B edits, no S7 repairs, no result-branch publication.
+name: LEANCAP baseline A B
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: leancap-initial
+  cancel-in-progress: false
+env:
+  PIN: "72fead102f663d5c7a407964a13dc0cf9d977207"
+  EDITS_PY: |
+    import sys, pathlib, subprocess
+    v=sys.argv[1]
+    root=pathlib.Path.cwd().resolve()
+    E=[]
+    if v in ("A","B"):
+        E += [
+          ("src/New/Data/AdmissibleData.lean",31,"m_mem : ↑m ∈ Icc (exp (logX / 2)) (2 * exp (logX / 2))","m_mem : ↑m ∈ Icc (exp (3 * logX / 5)) (2 * exp (3 * logX / 5))"),
+          ("src/New/Data/Magnitudes.lean",131,"instance : HasLogBound D u D.m (D.logX / 2 + ite u 2 0)","instance : HasLogBound D u D.m (3 * D.logX / 5 + ite u 2 0)"),
+          ("src/New/Data/DataExist.lean",62,"N (x / 2).exp 2, N (5 * x).exp 3","N (3 * x / 5).exp 2, N (5 * x).exp 3")]
+    if v=="B":
+        E += [
+          ("src/New/Data/AdmissibleData.lean",32,"r_mem : ↑r ∈ Icc (exp (5 * logX)) (3 * exp (5 * logX))","r_mem : ↑r ∈ Icc (exp (10 * logX)) (3 * exp (10 * logX))"),
+          *[("src/New/Data/Magnitudes.lean",n,"5 * D.logX","10 * D.logX") for n in (133,143,146)],
+          ("src/New/Data/Magnitudes.lean",161,"5.5 * D.logX","10.6 * D.logX"),
+          ("src/New/Data/DataExist.lean",62,"N (5 * x).exp 3","N (10 * x).exp 3")]
+    files={}
+    for p,n,a,b in E:
+        f=root/p
+        assert f.resolve().is_relative_to(root) and not f.is_symlink()
+        if f not in files: files[f]=f.read_bytes().decode("utf-8").splitlines(keepends=True)
+        line=files[f][n-1]
+        if line.count(a)!=1: raise ValueError(f"Edit mismatch {p}:{n}: {line!r}")
+        files[f][n-1]=line.replace(a,b)
+        print(f"validated {p}:{n}")
+    for f,lines in files.items(): f.write_bytes("".join(lines).encode("utf-8"))
+    subprocess.run(["git","diff","--check"],check=True)
+    print(f"{v}: {len(E)} packet edits; zero repairs")
+  PARSE_PY: |
+    import json, pathlib, re, sys, hashlib
+    o=pathlib.Path(sys.argv[1])
+    v,status,reason,code,elapsed=sys.argv[2:]
+    log=o/"build.log"
+    raw=log.read_text(encoding="utf-8",errors="replace") if log.exists() else ""
+    # Raw build.log is authoritative. Diagnostic blocks retain all lines until next log record.
+    lines=raw.splitlines(keepends=True)
+    heads=[i for i,l in enumerate(lines) if re.match(r"^(?:error|warning|info|trace): |^[✔✖⚠]",l)]
+    heads.append(len(lines))
+    errors=[]
+    for i,j in zip(heads,heads[1:]):
+        m=re.match(r"^error: (.+?\.lean):(\d+):(\d+):",lines[i])
+        if m: errors.append({"file":m[1],"line":int(m[2]),"column":int(m[3]),"error":"".join(lines[i:j])})
+    names=r"\b(?:nat_le_of_hasLogBound|nat_lt_of_hasLogBound|le_of_hasLogBound|lt_of_hasLogBound)\b"
+    goals=[{"file":e["file"],"line":e["line"],"lemma":re.search(names,e["error"])[0],"goal":e["error"]} for e in errors if "unsolved goals" in e["error"] and re.search(names,e["error"])]
+    diff=o/"diff.patch"
+    r={"variant":v,"status":status,"stop_reason":reason,"build_ok":True if status=="ok" else False if status=="compile_errors" else None,"partial":status=="stopped","build_exit_code":int(code) if code else None,"build_elapsed_seconds":int(elapsed) if elapsed else None,"diff":diff.read_text() if diff.exists() else "","size_repairs":[],"failing_files":list(dict.fromkeys(e["file"] for e in errors)),"first_substantive":None,"size_goals":goals,"all_compiler_errors":errors,"reporting_note":"Initial unmodified/packet-edit run, no S7 repairs. Substantive classification, source lemma statements and additional size goals require manual raw-log review. Empty size_goals is not evidence of absence."}
+    (o/"result.json").write_text(json.dumps(r,indent=2,ensure_ascii=False)+"\n")
+  DRIVER_SH: |
+    set -u
+    V="$1"
+    W="$GITHUB_WORKSPACE"
+    O="$W/out"
+    mkdir -p "$O"
+    STATUS=running; REASON=""; CODE=""; ELAPSED=""
+    stop() { STATUS=stopped; REASON="$1"; }
+    printf '%s\n' "$EDITS_PY" > "$O/edits.py"
+    printf '%s\n' "$PARSE_PY" > "$O/parse.py"
+    cp "$W/ctl/.github/workflows/leancap.yml" "$O/workflow.yml" || stop "workflow snapshot unavailable"
+    { uname -a; nproc; free -m; df -h .; echo "cache: $CACHE_RESULT"; } > "$O/machine.txt"
+    cd "$W/src/grh-compact" || exit 2
+    if [ "$STATUS" = running ]; then
+      { git rev-parse HEAD; cat lean-toolchain; git status --porcelain --untracked-files=no; } > "$O/source.txt"
+      [ "$(git rev-parse HEAD)" = "$PIN" ] && [ "$(cat lean-toolchain)" = "leanprover/lean4:v4.35.0" ] && git diff --quiet && git diff --cached --quiet || stop "source identity or clean baseline check failed"
+    fi
+    if [ "$STATUS" = running ]; then
+      python3 "$O/edits.py" "$V" > "$O/edits.log" 2>&1 || stop "packet edits failed"
+      git diff --binary > "$O/diff.patch"
+    fi
+    if [ "$STATUS" = running ]; then
+      (set -o pipefail; curl --retry 2 -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none) > "$O/elan.log" 2>&1 || stop "elan install failed"
+    fi
+    export PATH="$HOME/.elan/bin:$PATH"
+    if [ "$STATUS" = running ]; then
+      { lean --version && lake --version; } >> "$O/machine.txt" 2>&1 || stop "Lean or Lake unavailable"
+      grep -q 'version 4\.35\.0' "$O/machine.txt" || stop "Lean version mismatch"
+    fi
+    if [ "$STATUS" = running ]; then
+      timeout --signal=TERM --kill-after=30 25m lake exe cache get > "$O/cache.log" 2>&1 || stop "cache fetch failed or timed out"
+    fi
+    if [ "$STATUS" = running ]; then
+      (while true; do
+        echo "$(date +%s) $(free -m | awk '/Mem:/{print $3}') $(ps -eo comm=,rss= | awk '$1=="lean"||$1=="lake"{s+=$2} END{print int(s/1024)}')" >> "$O/mem_samples.txt"
+        sleep 10
+      done) & SAMPLER=$!
+      T0=$(date +%s)
+      timeout --signal=TERM --kill-after=120 300m /usr/bin/time -v -o "$O/time_v.txt" lake build > "$O/build.log" 2>&1
+      CODE=$?
+      ELAPSED=$(($(date +%s)-T0))
+      kill "$SAMPLER" 2>/dev/null || true
+      sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' > "$O/oom_kernel.txt" || true
+      grep -iE 'out of memory|std::bad_alloc|cannot allocate memory' "$O/build.log" > "$O/oom_log.txt" || true
+      if [ -s "$O/oom_kernel.txt" ] || [ -s "$O/oom_log.txt" ]; then stop "possible memory exhaustion (exit $CODE)"
+      elif [ "$CODE" = 0 ]; then STATUS=ok
+      elif [ "$CODE" = 124 ]; then stop "build timeout"
+      elif [ "$CODE" = 137 ] || [ "$CODE" = 143 ]; then stop "build killed or terminated"
+      elif grep -qiE '(^|[[:space:]])(killed|segmentation fault|signal 9|signal 15)([[:space:]]|$)' "$O/build.log"; then stop "possible process termination"
+      elif grep -qE '^error: .+\.lean:[0-9]+:[0-9]+:' "$O/build.log"; then STATUS=compile_errors
+      else stop "nonzero exit without recognised Lean error"; fi
+    fi
+    printf 'variant: %s\nstatus: %s\nstop_reason: %s\nexit: %s\nelapsed: %s\n' "$V" "$STATUS" "$REASON" "$CODE" "$ELAPSED" > "$O/result.txt"
+    python3 "$O/parse.py" "$O" "$V" "$STATUS" "$REASON" "$CODE" "$ELAPSED" || { stop "result parser failed"; echo "$STATUS: $REASON" >> "$O/result.txt"; }
+    echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+    cat "$O/result.txt" >> "$GITHUB_STEP_SUMMARY"
+    exit 0
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ctl
+          persist-credentials: false
+      - name: Build baseline
+        id: run
+        env:
+          CACHE_RESULT: "none"
+        run: bash -c "$DRIVER_SH" driver baseline
+      - uses: actions/cache/save@v4
+        if: steps.run.outputs.status == 'ok'
+        with:
+          path: src/grh-compact/.lake/build
+          key: leancap-clean-${{ env.PIN }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Fingerprint available evidence
+        if: always()
+        run: |
+          mkdir -p out
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leancap-baseline-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
+  A:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    needs: baseline
+    if: needs.baseline.outputs.status == 'ok'
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ctl
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: src/grh-compact/.lake/build
+          key: leancap-clean-${{ env.PIN }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Build A
+        id: run
+        env:
+          CACHE_RESULT: "${{ steps.restore.outputs.cache-matched-key || 'miss' }}"
+        run: bash -c "$DRIVER_SH" driver A
+      - name: Fingerprint available evidence
+        if: always()
+        run: |
+          mkdir -p out
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leancap-A-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
+  B:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    needs: [baseline, A]
+    if: needs.baseline.outputs.status == 'ok' && (needs.A.outputs.status == 'ok' || needs.A.outputs.status == 'compile_errors')
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ctl
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: src/grh-compact/.lake/build
+          key: leancap-clean-${{ env.PIN }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Build B
+        id: run
+        env:
+          CACHE_RESULT: "${{ steps.restore.outputs.cache-matched-key || 'miss' }}"
+        run: bash -c "$DRIVER_SH" driver B
+      - name: Fingerprint available evidence
+        if: always()
+        run: |
+          mkdir -p out
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leancap-B-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
