@@ -1,0 +1,28 @@
+name: LEANCAP readiness
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: 72fead102f663d5c7a407964a13dc0cf9d977207
+          path: src
+          persist-credentials: false
+      - name: Verify pinned public source and runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C src rev-parse HEAD)" = "72fead102f663d5c7a407964a13dc0cf9d977207"
+          test "$(cat src/grh-compact/lean-toolchain)" = "leanprover/lean4:v4.35.0"
+          git -C src rev-parse HEAD
+          cat src/grh-compact/lean-toolchain
+          nproc
+          free -m
+          df -h .
+          echo "Readiness source and runner checks passed; no Lean build performed."
