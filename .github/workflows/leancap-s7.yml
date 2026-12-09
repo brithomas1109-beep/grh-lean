@@ -1,0 +1,263 @@
+# LEANCAP-001 S7 continuation; no private inputs or sealed predictions.
+name: LEANCAP S7 controlled repairs
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: leancap-s7
+  cancel-in-progress: false
+env:
+  PIN: "72fead102f663d5c7a407964a13dc0cf9d977207"
+  EDITS_PY: |
+    import sys, pathlib, subprocess
+    v=sys.argv[1]
+    root=pathlib.Path.cwd().resolve()
+    E=[]
+    if v in ("A","B"):
+        E += [
+          ("src/New/Data/AdmissibleData.lean",31,"m_mem : ↑m ∈ Icc (exp (logX / 2)) (2 * exp (logX / 2))","m_mem : ↑m ∈ Icc (exp (3 * logX / 5)) (2 * exp (3 * logX / 5))"),
+          ("src/New/Data/Magnitudes.lean",131,"instance : HasLogBound D u D.m (D.logX / 2 + ite u 2 0)","instance : HasLogBound D u D.m (3 * D.logX / 5 + ite u 2 0)"),
+          ("src/New/Data/DataExist.lean",62,"N (x / 2).exp 2, N (5 * x).exp 3","N (3 * x / 5).exp 2, N (5 * x).exp 3")]
+    if v=="B":
+        E += [
+          ("src/New/Data/AdmissibleData.lean",32,"r_mem : ↑r ∈ Icc (exp (5 * logX)) (3 * exp (5 * logX))","r_mem : ↑r ∈ Icc (exp (10 * logX)) (3 * exp (10 * logX))"),
+          *[("src/New/Data/Magnitudes.lean",n,"5 * D.logX","10 * D.logX") for n in (133,143,146)],
+          ("src/New/Data/Magnitudes.lean",161,"5.5 * D.logX","10.6 * D.logX"),
+          ("src/New/Data/DataExist.lean",62,"N (5 * x).exp 3","N (10 * x).exp 3")]
+    files={}
+    for p,n,a,b in E:
+        f=root/p
+        assert f.resolve().is_relative_to(root) and not f.is_symlink()
+        if f not in files: files[f]=f.read_bytes().decode("utf-8").splitlines(keepends=True)
+        line=files[f][n-1]
+        if line.count(a)!=1: raise ValueError(f"Edit mismatch {p}:{n}: {line!r}")
+        files[f][n-1]=line.replace(a,b)
+        print(f"validated {p}:{n}")
+    for f,lines in files.items(): f.write_bytes("".join(lines).encode("utf-8"))
+    subprocess.run(["git","diff","--check"],check=True)
+    print(f"{v}: {len(E)} packet edits; zero repairs")
+  REPAIR_PY: |
+    import hashlib, json, pathlib, re, subprocess, sys, time, os
+    V=sys.argv[1]; O=pathlib.Path(sys.argv[2]).resolve(); ROOT=pathlib.Path.cwd().resolve()
+    O.mkdir(exist_ok=True,parents=True)
+    M="src/New/Data/Magnitudes.lean"
+    I="src/New/Seesaw/IndexTypes.lean"
+    G="src/New/Trace/GoodIdempotent.lean"
+    # Rows: name, path, declaration line, last body line, exact old/new expression.
+    # Only exact, source-derived, observed S7 repairs. No proof-body or DataExist repair.
+    rows=[
+     ("tower",M,151,152,"11 * D.logX","13.2 * D.logX"),
+     ("f",M,155,156,"11 * D.logX","13.2 * D.logX"),
+     ("rank",M,161,161,"5.5 * D.logX","5.6 * D.logX"),
+     ("half_gap",M,173,173,"40 * D.logX","80 * D.logX"),
+     ("gap",M,175,175,"40 * D.logX","80 * D.logX"),
+     ("log_N",I,164,165,"D.logX / 2","3 * D.logX / 5"),
+     ("varrho",G,29,30,"D.logX / 2","3 * D.logX / 5")]
+    rows=[r for r in rows if not (V=="B" and r[0]=="rank") and not (V=="A" and r[0] in ("half_gap","gap"))]
+    # Original artifact/run evidence: 48233110025, A 16262737880, B 16263715008.
+    initial={"A":["tower","rank"],"B":["tower","half_gap"]}[V]
+    ledger={"variant":V,"initial_run":48233110025,"initial_artifact":{"A":16262737880,"B":16263715008}[V],"rounds":[],"size_repairs":[],"status":"running","stop_reason":"","build_ok":None,"partial":True}
+    def save():
+        (O/"result.json").write_text(json.dumps(ledger,ensure_ascii=False,indent=2)+"\n")
+    def diff(path):
+        path.write_bytes(subprocess.check_output(["git","diff","--binary"]))
+    def apply(row,evidence):
+        name,p,n,last,a,b=row
+        f=ROOT/p
+        if not f.resolve().is_relative_to(ROOT) or f.is_symlink() or any(x.is_symlink() for x in f.parents if x!=ROOT and x.is_relative_to(ROOT)):
+            raise ValueError("unsafe repair path")
+        data=f.read_bytes().decode("utf-8").splitlines(keepends=True)
+        line=data[n-1]
+        if not line.lstrip().startswith("instance") or "HasLogBound" not in line or line.count(a)!=1:
+            raise ValueError("repair exact match failed: "+p+":"+str(n))
+        new=line.replace(a,b)
+        data[n-1]=new
+        f.write_bytes("".join(data).encode("utf-8"))
+        ledger["size_repairs"].append({"name":name,"file":p,"line":n,"from":line.rstrip("\n"),"to":new.rstrip("\n"),"evidence":evidence})
+        subprocess.run(["git","diff","--check"],check=True)
+        diff(O/("repair_%02d.patch"%len(ledger["size_repairs"])))
+        save()
+    def diagnostics(raw):
+        lines=raw.splitlines(keepends=True)
+        heads=[i for i,l in enumerate(lines) if re.match(r"^(?:error|warning|info|trace): |^[✔✖⚠]",l)]
+        heads.append(len(lines))
+        out=[]
+        for i,j in zip(heads,heads[1:]):
+            m=re.match(r"^error: (.+?\.lean):(\d+):(\d+):",lines[i])
+            if m: out.append({"file":m[1],"line":int(m[2]),"column":int(m[3]),"error":"".join(lines[i:j])})
+        return out
+    def norm(p):
+        if p.startswith("src/New/"):return p
+        return None
+    def select(errors,applied):
+        selected=[]
+        for row in rows:
+            name,p,n,last,_,_=row
+            if name in applied:continue
+            hits=[e for e in errors if norm(e["file"])==p and n<=e["line"]<=last]
+            # Restrict automatic edits to observed exponent comparison diagnostics.
+            if any("could not synthesize default value for parameter 'a'" in e["error"] for e in hits) and any("grind" in e["error"] for e in hits):
+                selected.append((row,hits))
+        return selected
+    def main():
+        applied=set()
+        for name in initial:
+            row=next(r for r in rows if r[0]==name)
+            apply(row,{"original_run":48233110025,"original_artifact":ledger["initial_artifact"],"diagnostic_lines":{"tower":152,"rank":161,"half_gap":173}[name]})
+            applied.add(name)
+        start=time.monotonic()
+        for j in range(1,9):
+            d=O/("round_%02d"%j);d.mkdir()
+            diff(d/"diff.patch")
+            remaining=int(300*60-(time.monotonic()-start))
+            if remaining<60: return "stopped","cumulative build budget exhausted"
+            t=time.monotonic()
+            with (d/"build.log").open("wb") as f:
+                result=subprocess.run(["timeout","--signal=TERM","--kill-after=120",str(remaining),"/usr/bin/time","-v","-o",str(d/"time_v.txt"),"lake","build"],stdout=f,stderr=subprocess.STDOUT)
+            code=result.returncode
+            raw=(d/"build.log").read_text(encoding="utf-8",errors="replace")
+            err=diagnostics(raw)
+            kernel=subprocess.run(["sudo","dmesg"],capture_output=True,text=True)
+            oom=[l for l in kernel.stdout.splitlines() if re.search(r"out of memory|oom-kill|killed process",l,re.I)]
+            (d/"oom_kernel.txt").write_text("\n".join(oom))
+            rec={"round":j,"exit":code,"seconds":round(time.monotonic()-t,3),"errors":err,"failing_files":list(dict.fromkeys(e["file"] for e in err)),"kernel_access":kernel.returncode==0}
+            ledger["rounds"].append(rec)
+            save()
+            if oom or re.search(r"out of memory|std::bad_alloc|cannot allocate memory|segmentation fault|signal 9|signal 15|(?m:\bKilled\b)",raw,re.I) or code in (124,137,143) or code<0:
+                return "stopped","timeout, kill, possible memory exhaustion, or infrastructure termination"
+            if code==0:
+                ledger["build_ok"]=True
+                ledger["partial"]=False
+                return "ok",""
+            if not err:return "stopped","nonzero exit without source diagnostic"
+            # A DataExist failure is preserved; never change its proof.
+            candidates=select(err,applied)
+            if not candidates:
+                ledger["build_ok"]=False
+                return "compile_errors_review","remaining compiler diagnostics require source classification; no further recognised S7 repair"
+            if j==8:return "stopped","repair round ceiling; candidates remain"
+            for row,hits in candidates:
+                apply(row,{"round":j,"errors":hits})
+                applied.add(row[0])
+        return "stopped","repair round ceiling"
+    try:
+        status,reason=main()
+    except Exception as e:
+        status,reason="stopped",repr(e)
+    ledger["status"]=status;ledger["stop_reason"]=reason
+    # Do not call any compiler error substantive without manual review of source and full logs.
+    ledger["first_substantive"]=None
+    ledger["size_goals"]=[] 
+    diff(O/"diff.patch")
+    save()
+    (O/"result.txt").write_text(f"{V}: {status}\n{reason}\nrounds: {len(ledger['rounds'])}\nrepairs: {len(ledger['size_repairs'])}\n")
+    with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write(f"status={status}\n")
+  DRIVER_SH: |
+    set -euo pipefail
+    V="$1"
+    W="$GITHUB_WORKSPACE"
+    O="$W/out"
+    mkdir -p "$O"
+    stop() {
+      printf 'status=stopped\n' >> "$GITHUB_OUTPUT"
+      printf '%s\n' "$1" > "$O/stop.txt"
+      exit 1
+    }
+    printf '%s\n' "$EDITS_PY" > "$O/edits.py"
+    printf '%s\n' "$REPAIR_PY" > "$O/repair.py"
+    cp "$W/ctl/.github/workflows/leancap-s7.yml" "$O/workflow.yml"
+    { uname -a; nproc; free -m; df -h .; } > "$O/machine.txt"
+    cd "$W/src/grh-compact"
+    { git rev-parse HEAD; cat lean-toolchain; git status --porcelain --untracked-files=no; } > "$O/source.txt"
+    [ "$(git rev-parse HEAD)" = "$PIN" ] && [ "$(cat lean-toolchain)" = "leanprover/lean4:v4.35.0" ] && git diff --quiet && git diff --cached --quiet || stop "source identity or clean checkout check failed"
+    [ "$CACHE_HIT" = true ] || stop "original verified baseline cache unavailable; no expensive clean rebuild authorised by this workflow"
+    python3 -m py_compile "$O/edits.py" "$O/repair.py" || stop "runner syntax error"
+    python3 "$O/edits.py" "$V" > "$O/edits.log" 2>&1 || stop "initial edits failed"
+    git diff --binary > "$O/initial.patch"
+    curl --retry 2 -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none > "$O/elan.log" 2>&1 || stop "elan install failed"
+    export PATH="$HOME/.elan/bin:$PATH"
+    { lean --version && lake --version; } >> "$O/machine.txt" 2>&1 || stop "Lean or Lake unavailable"
+    grep -q 'version 4\.35\.0' "$O/machine.txt" || stop "Lean version mismatch"
+    timeout --signal=TERM --kill-after=30 25m lake exe cache get > "$O/cache.log" 2>&1 || stop "Mathlib cache step failed"
+    python3 "$O/repair.py" "$V" "$O" || stop "repair runner error"
+    cat "$O/result.txt" >> "$GITHUB_STEP_SUMMARY"
+jobs:
+  A:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ctl
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: src/grh-compact/.lake/build
+          key: leancap-clean-72fead102f663d5c7a407964a13dc0cf9d977207-48233110025-1
+      - name: Controlled S7 build A
+        id: run
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: bash -c "$DRIVER_SH" driver A
+      - name: Fingerprint available evidence
+        if: always()
+        run: |
+          mkdir -p out
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leancap-s7-A-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
+  B:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    needs: A
+    if: needs.A.outputs.status == 'ok' || needs.A.outputs.status == 'compile_errors_review'
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: ctl
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: src/grh-compact/.lake/build
+          key: leancap-clean-72fead102f663d5c7a407964a13dc0cf9d977207-48233110025-1
+      - name: Controlled S7 build B
+        id: run
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: bash -c "$DRIVER_SH" driver B
+      - name: Fingerprint available evidence
+        if: always()
+        run: |
+          mkdir -p out
+          cd out
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leancap-s7-B-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
