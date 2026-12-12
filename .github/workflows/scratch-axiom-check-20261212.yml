@@ -1,0 +1,144 @@
+name: SCRATCH pinned RH axiom and statement check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/scratch-axiom-check-20261212.yml'
+permissions:
+  contents: read
+concurrency:
+  group: scratch-pinned-rh-axioms-20261212
+  cancel-in-progress: false
+env:
+  PIN: '72fead102f663d5c7a407964a13dc0cf9d977207'
+  MATHLIB_PIN: '56a005855ea17e0b0958f73ec801ae140b0a1679'
+jobs:
+  axiom-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Read-only checkout of upstream pin
+        uses: actions/checkout@v4
+        with:
+          repository: lsernau/grh-lean
+          ref: ${{ env.PIN }}
+          path: upstream
+          persist-credentials: false
+      - name: Scratch verification
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          O="$GITHUB_WORKSPACE/axiom-evidence"
+          mkdir -p "$O"
+          printf 'INCOMPLETE\n' > "$O/verdict.txt"
+          cd "$GITHUB_WORKSPACE/upstream/grh-compact"
+          { uname -a; cat /etc/os-release; nproc; free -m; df -h .; } | tee "$O/machine.txt"
+          { git rev-parse HEAD; git status --porcelain; } | tee "$O/source.txt"
+          test "$(git rev-parse HEAD)" = "$PIN"
+          test -z "$(git status --porcelain)"
+          sha256sum src/Main.lean src/Statements.lean scripts/PrintAxioms.lean Challenge.lean comparator.json lean-toolchain lake-manifest.json | tee "$O/source-sha256.txt"
+          python3 - "$O/source-sha256.txt" <<'PY'
+          import sys
+          expected = {
+            'src/Main.lean':'e831c518e29e2f1b',
+            'src/Statements.lean':'79ef7ca776e42abe',
+            'scripts/PrintAxioms.lean':'9d6e2aae8260e492',
+            'Challenge.lean':'b729a3ccbc3290cf',
+            'comparator.json':'af227d4d6a09bd14',
+            'lean-toolchain':'ca5f1f601d34c490',
+            'lake-manifest.json':'1390a02c1729c30d',
+          }
+          observed = dict((p,h) for h,p in (line.strip().split(None,1) for line in open(sys.argv[1])))
+          assert set(observed)==set(expected)
+          assert all(observed[p].startswith(h) for p,h in expected.items())
+          print('All seven SHA-256 prefixes match.')
+          PY
+          test "$(cat lean-toolchain)" = "leanprover/lean4:v4.35.0"
+          cp src/Main.lean "$O/Main.lean.txt"
+          cp src/Statements.lean "$O/Statements.lean.txt"
+          cp Challenge.lean "$O/Challenge.lean.txt"
+          cp comparator.json "$O/comparator.json"
+          grep -rn 'def RiemannHypothesis' src > "$O/redefinition-hits.txt" || test "$?" -eq 1
+          grep -rnE '^[[:space:]]*(axiom|unsafe|opaque)\b|\b(sorry|admit|native_decide|implemented_by)\b|@\[[[:space:]]*extern' src > "$O/trust-keyword-hits.txt" || test "$?" -eq 1
+          timeout 10m bash -o pipefail -c 'curl --retry 2 -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none' 2>&1 | tee "$O/elan.log"
+          export PATH="$HOME/.elan/bin:$PATH"
+          { lean --version; lake --version; } | tee -a "$O/machine.txt"
+          grep -q 'version 4\.35\.0' "$O/machine.txt"
+          timeout --kill-after=30s 25m lake exe cache get 2>&1 | tee "$O/cache.log"
+          git -C .lake/packages/mathlib rev-parse HEAD | tee "$O/mathlib-pin.txt"
+          test "$(cat "$O/mathlib-pin.txt")" = "$MATHLIB_PIN"
+          grep -rn -A 4 'def RiemannHypothesis' .lake/packages/mathlib/Mathlib > "$O/mathlib-rh-definition.txt"
+          cat "$O/mathlib-rh-definition.txt"
+          (while true; do
+            printf '%s ' "$(date -u +%FT%TZ)"
+            free -m | awk '/Mem:/{printf "system_used_MiB=%s system_available_MiB=%s ",$3,$7}'
+            ps -eo comm=,rss= | awk '$1=="lean"||$1=="lake"{s+=$2} END{printf "lean_lake_rss_sum_MiB=%d\n",s/1024}'
+            sleep 10
+          done) > "$O/mem_samples.txt" &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          start=$(date +%s)
+          set +e
+          timeout --signal=TERM --kill-after=120s 300m /usr/bin/time -v -o "$O/time_v.txt" lake build 2>&1 | tee "$O/build.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          code="${codes[0]}"
+          printf 'build_exit=%s\ntee_exit=%s\nelapsed_seconds=%s\n' "$code" "${codes[1]}" "$(($(date +%s)-start))" | tee "$O/build-status.txt"
+          tail -30 "$O/build.log"
+          grep -n "declaration uses 'sorry'" "$O/build.log" > "$O/sorry-warnings.txt" || test "$?" -eq 1
+          sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' > "$O/oom-kernel.txt" || true
+          grep -iE 'out of memory|std::bad_alloc|cannot allocate memory' "$O/build.log" > "$O/oom-log.txt" || true
+          if [ "$code" -eq 124 ] || [ "$code" -eq 137 ] || [ "$code" -eq 143 ] || [ -s "$O/oom-kernel.txt" ] || [ -s "$O/oom-log.txt" ]; then
+            printf 'INCOMPLETE: timeout or possible memory exhaustion; stop, no retry\n' | tee "$O/verdict.txt"
+            exit 1
+          fi
+          if [ "$code" -ne 0 ]; then
+            printf 'BUILD FAILED: inspect raw output before interpretation\n' | tee "$O/verdict.txt"
+            exit 1
+          fi
+          test "${codes[1]}" -eq 0
+          timeout --kill-after=30s 15m lake env lean scripts/PrintAxioms.lean 2>&1 | tee "$O/axioms.log"
+          git status --porcelain | tee "$O/final-tree-status.txt"
+          test ! -s "$O/final-tree-status.txt"
+          sha256sum -c "$O/source-sha256.txt" | tee "$O/final-source-check.txt"
+          python3 - "$O" <<'PY'
+          import pathlib, re, sys, json
+          o=pathlib.Path(sys.argv[1])
+          names=json.loads((o/'comparator.json').read_text())['theorem_names']
+          found={}
+          for line in (o/'axioms.log').read_text().splitlines():
+              m=re.fullmatch(r"'([^']+)' depends on axioms: \[([^\]]*)\]",line.strip())
+              if m:
+                  assert m.group(1) not in found, 'Duplicate axiom result'
+                  found[m.group(1)]={x.strip() for x in m.group(2).split(',') if x.strip()}
+          if set(found)!=set(names):
+              verdict='INCOMPLETE: missing or unexpected theorem output'
+          elif any(x-{'propext','Classical.choice','Quot.sound'} for x in found.values()):
+              verdict='EXTRA AXIOM FOUND'
+          elif (o/'sorry-warnings.txt').stat().st_size:
+              verdict='INCOMPLETE: sorry warning requires review'
+          elif any(x!={'propext','Classical.choice','Quot.sound'} for x in found.values()):
+              verdict='INCOMPLETE: axiom sets differ from expected; review'
+          else:
+              verdict='AXIOM SETS MATCH: final CLEAN verdict requires statement and keyword review'
+          (o/'verdict.txt').write_text(verdict+'\n')
+          print(verdict)
+          if not verdict.startswith('AXIOM SETS MATCH'): sys.exit(1)
+          PY
+      - name: Preserve raw evidence
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p axiom-evidence
+          cd axiom-evidence
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          if [ -f verdict.txt ]; then cat verdict.txt >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f build-status.txt ]; then cat build-status.txt >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ -f axioms.log ]; then cat axioms.log >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scratch-rh-axiom-evidence
+          path: axiom-evidence/
+          retention-days: 30
